@@ -274,7 +274,19 @@ def search_policy(details, broaden=True):
             found[url] = max(found.get(url, -1), policy_rank(url))
     if not found and failures == len(set(queries)) and failures:
         raise RuntimeError("Policy search service unavailable. Please retry later.")
-    return sorted(found, key=lambda u: found[u], reverse=True)
+    def relevance(url):
+        path = urlparse(url).path.lower()
+        product = compact(plan)
+        filename = path.rsplit("/", 1)[-1]
+        filename_stem = compact(filename.removesuffix(".pdf"))
+        score = found[url]
+        if product and product in compact(path):
+            score += 50
+        if product and filename_stem == product:
+            score += 80
+        return score
+
+    return sorted(found, key=relevance, reverse=True)
 
 
 class PolicyLinks(HTMLParser):
