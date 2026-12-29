@@ -286,7 +286,12 @@ def search_policy(details, broaden=True):
             score += 80
         return score
 
-    return sorted(found, key=relevance, reverse=True)
+    ranked = sorted(found, key=relevance, reverse=True)
+    print("[DEBUG] Search candidates:", len(ranked), flush=True)
+    for u in ranked:
+        print("[DEBUG] Candidate:", urlparse(u).hostname,
+              urlparse(u).path.rsplit("/", 1)[-1], flush=True)
+    return ranked
 
 
 class PolicyLinks(HTMLParser):
@@ -405,6 +410,14 @@ def retrieve_policies(details, deadline):
             continue
         seen.add(url)
         doc = read_policy(url, deadline)
+        print("[DEBUG] PDF download:", bool(doc),
+              "Pages:", len(doc.get("pages", {})) if doc else 0,
+              flush=True)
+        if doc and doc.get("pages"):
+            print("[DEBUG] Product match:",
+                  matches_plan(doc, details.get("plan"),
+                               details.get("uin")),
+                  flush=True)
         if not doc:
             continue
         if doc.get("links"):
