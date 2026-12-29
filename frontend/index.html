@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ClaimAssist</title><link rel="stylesheet" href="styles.css"></head>
+<body><div class="shell">
+<aside class="sidebar">
+<a class="brand" href="#overview"><span class="brandmark">C<span>+</span></span><span>claim<span class="brandaccent">assist</span><small>INSURANCE CLARITY</small></span></a>
+<div class="navgroup">WORKSPACE</div>
+<nav aria-label="Main navigation">
+<a href="#overview" data-nav="overview"><span class="ico">◈</span>Overview</a>
+<a href="#review" data-nav="review"><span class="ico">▤</span>New claim review</a>
+<div class="navgroup reportlabel">YOUR ASSESSMENT</div>
+<a href="#verdict" data-nav="verdict"><span class="ico">◎</span>Claim verdict<span class="navdot"></span></a>
+<a href="#evidence" data-nav="evidence"><span class="ico">⌑</span>Policy evidence<span class="navdot"></span></a>
+<a href="#actions" data-nav="actions"><span class="ico">☷</span>Action plan<span class="navdot"></span></a>
+<a href="#message" data-nav="message"><span class="ico">✉</span>Insurer message<span class="navdot"></span></a>
+<a href="#help" data-nav="help"><span class="ico">?</span>Help & privacy</a>
+</nav>
+<div class="sidefoot"><span class="statusdot"></span><div>Independent prototype<small>Use de-identified letters only.</small></div></div>
+</aside>
+<main>
+<header class="topbar"><div class="crumb"><span>ClaimAssist</span><span class="slash">/</span><span id="current-page">Overview</span></div><div class="topright"><span class="secure">● No account required</span><button class="button ghost small" id="new-review">+ New review</button></div></header>
+<div class="content" id="content">
+<section id="overview" class="page">
+<div class="intro"><div><div class="eyebrow">HEALTH INSURANCE CLAIMS</div><h1>Clarity starts here.</h1><p>Make sense of a rejected health insurance claim.</p></div><span class="tag">INDIA · CLAIM REVIEW</span></div>
+<div class="hero">
+<div class="hero-copy"><div class="hero-label"><span class="pulse"></span> POLICY-LED ASSESSMENT</div><h2>Rejected doesn't<br>mean resolved.</h2><p>Get a clear assessment of the insurer's decision, supported by actual policy wording.</p><a class="button primary" href="#review">Review a claim <span>→</span></a><span class="hero-note">Paste a letter or upload a PDF</span></div>
+<div class="hero-art" aria-hidden="true"><div class="orb orb1"></div><div class="orb orb2"></div><div class="document"><div class="paper-top"><span></span><span></span></div><div class="line l1"></div><div class="line l2"></div><div class="line l3"></div><div class="highlightline"><i>✓</i><span></span></div><div class="line l4"></div></div><div class="floatcard"><span class="check">✓</span><div>Evidence checked<small>Against the source document</small></div></div></div>
+</div>
+<div class="sectionhead"><div><h2>One review. Four clear outcomes.</h2><p>Go directly to the information you need.</p></div><a href="#review" class="textlink">Start a review →</a></div>
+<div class="featuregrid">
+<a class="feature" href="#verdict"><div class="featureicon green">◎</div><span class="featurearrow">↗</span><h3>Claim verdict</h3><p>See if the rejection appears justified or can be challenged.</p><span class="featurefoot">Understand the decision</span></a>
+<a class="feature" href="#evidence"><div class="featureicon blue">⌑</div><span class="featurearrow">↗</span><h3>Policy evidence</h3><p>Read verified quotations, page references and source links.</p><span class="featurefoot">Check the facts</span></a>
+<a class="feature" href="#actions"><div class="featureicon amber">☷</div><span class="featurearrow">↗</span><h3>Action plan</h3><p>Know what to gather, who to approach and what to do next.</p><span class="featurefoot">Take the next step</span></a>
+<a class="feature" href="#message"><div class="featureicon violet">✉</div><span class="featurearrow">↗</span><h3>Insurer message</h3><p>Get a draft response to review and send yourself.</p><span class="featurefoot">Respond confidently</span></a>
+</div>
+<div class="banner"><span class="trusticon">i</span><div><b>Built to acknowledge uncertainty.</b><p>If the applicable wording or necessary facts cannot be verified, ClaimAssist does not promise a claim outcome.</p></div><a href="#help" class="textlink">How it works →</a></div>
+</section>
+<section id="review" class="page" hidden>
+<div class="intro"><div><div class="eyebrow">NEW REVIEW</div><h1>Let’s review your claim.</h1><p>Start with the rejection letter. No insurance expertise needed.</p></div></div>
+<div class="reviewgrid">
+<div class="panel inputpanel"><div class="paneltop"><div class="stepnum">01</div><div><h2>Your rejection letter</h2><p>Choose how to submit your document.</p></div></div>
+<div class="switch" role="group" aria-label="Input method"><button class="selected" id="mode-text" type="button">▤ Paste letter</button><button id="mode-pdf" type="button">↑ Upload PDF</button></div>
+<div id="text-input"><div class="fieldhead"><label for="letter">Letter contents</label><button class="linkbutton" id="sample" type="button">Try a fictional example ↗</button></div><textarea id="letter" maxlength="25000" placeholder="Paste the rejection letter here… Include the plan name, policy dates and rejection reason if available."></textarea><div class="counter"><span>50 characters minimum</span><span id="count">0 / 25,000</span></div></div>
+<div id="pdf-input" hidden><label for="file" id="dropzone" class="dropzone"><span class="uploadicon">↑</span><strong id="filename">Choose a PDF or drop it here</strong><span>Text-based PDF · Up to 10 MB</span><input type="file" id="file" accept="application/pdf,.pdf"></label><button id="removefile" type="button" class="linkbutton" hidden>Remove file</button></div>
+<div class="privacy"><span>i</span><p>Use fictional or fully anonymised letters. Remove names, policy numbers, contact details and other identifying information. External AI services process the text.</p></div>
+<label class="confirm"><input type="checkbox" id="confirm"><span>I confirm that the letter is fictional or personal details have been removed.</span></label>
+<div id="error" class="error" role="alert" hidden></div><div id="loading" class="loading" role="status" hidden><span class="spinner"></span><div><b>Review in progress</b><small>Searching policy sources and checking evidence. This may take a few minutes.</small></div></div>
+<button class="button primary full" id="submit" type="button" disabled>Review my claim <span>→</span></button>
+</div>
+<aside class="panel guide"><div class="guidebadge">WHAT HAPPENS NEXT</div><h2>From letter to clarity.</h2><div class="timeline"><div><span>1</span><div><b>Read your claim</b><p>Identify the plan, dates and stated reason.</p></div></div><div><span>2</span><div><b>Find the policy</b><p>Search official insurer documents.</p></div></div><div><span>3</span><div><b>Verify the evidence</b><p>Compare cited quotations against the source.</p></div></div><div><span>4</span><div><b>Explain the outcome</b><p>Deliver your verdict and next steps.</p></div></div></div><div class="guidefoot">No payment. No user API key. No installation.</div></aside>
+</div></section>
+<section id="verdict" class="page resultpage" hidden><div class="intro"><div><div class="eyebrow">YOUR ASSESSMENT</div><h1>Claim verdict</h1><p>Understand the reason behind the decision.</p></div><button data-download="report" class="button ghost reportonly">↓ Download report</button></div><div id="verdict-empty" class="empty"></div><div class="reportonly" hidden><div class="verdictbox" id="verdictbox"><div class="eyebrow">PRELIMINARY ASSESSMENT</div><h2 id="verdict-title"></h2><p>Subject to the applicable policy version, endorsements and complete claim facts.</p></div><div class="panel resultpanel"><h2>What this means for you</h2><div class="prose" id="explanation"></div></div><div class="nextrow"><a class="button primary" href="#evidence">Examine the policy evidence →</a><a class="button ghost" href="#actions">View next steps</a></div></div></section>
+<section id="evidence" class="page resultpage" hidden><div class="intro"><div><div class="eyebrow">YOUR ASSESSMENT</div><h1>Policy evidence</h1><p>Inspect the exact wording used in the assessment.</p></div><span class="tag reportonly">SOURCE DOCUMENTS</span></div><div id="evidence-empty" class="empty"></div><div class="reportonly" hidden><div class="evidence-list" id="evidence-list"></div><div class="nextrow"><a class="button primary" href="#actions">See what to do next →</a><a class="button ghost" href="#verdict">← Verdict</a></div></div></section>
+<section id="actions" class="page resultpage" hidden><div class="intro"><div><div class="eyebrow">YOUR ASSESSMENT</div><h1>Your next steps</h1><p>Use this checklist to organise your response.</p></div></div><div id="actions-empty" class="empty"></div><div class="reportonly" hidden><div class="panel resultpanel"><div class="sectionhead compact"><h2>Action checklist</h2><span class="tag" id="action-count">0 complete</span></div><div id="action-list"></div></div><div class="nextrow"><a class="button primary" href="#message">Prepare insurer message →</a></div></div></section>
+<section id="message" class="page resultpage" hidden><div class="intro"><div><div class="eyebrow">YOUR ASSESSMENT</div><h1>Insurer message</h1><p>Review the draft before sending it to your insurer.</p></div></div><div id="message-empty" class="empty"></div><div class="reportonly" hidden><div class="panel resultpanel"><div class="sectionhead compact"><h2>Draft response</h2><button class="button ghost small" id="copy-message">Copy message</button></div><div class="letterpaper prose" id="message-text"></div><div class="nextrow"><button class="button primary" data-download="message">↓ Download message</button><button class="button ghost" data-download="report">↓ Complete report</button></div><p class="notice">Nothing is sent automatically.</p></div></div></section>
+<section id="help" class="page" hidden><div class="intro"><div><div class="eyebrow">SUPPORT</div><h1>Help & privacy</h1><p>What to know before you use ClaimAssist.</p></div></div><div class="panel faq"><details open><summary>What can ClaimAssist review?</summary><p>Text or PDF health insurance rejection letters. It searches supported official insurer websites and uses the retrieved wording to produce a preliminary assessment.</p></details><details><summary>Is this a guaranteed claim outcome?</summary><p>No. Policy version, endorsements, missing facts, and interpretation may affect the decision. An exact quotation check is not a guarantee that a policy has been interpreted correctly.</p></details><details><summary>What about privacy?</summary><p>Use fictional or fully anonymised documents only. The text goes to an external AI provider. Search queries use extracted policy details. The current assessment is held in the session, not deliberately saved to a database.</p></details><details><summary>Why might an analysis be unavailable?</summary><p>Free AI usage limits, unavailable policy files, text extraction issues and policy-version uncertainty can prevent a reliable assessment.</p></details><details><summary>Can I use the draft immediately?</summary><p>Read it first, verify your details and only then send it yourself. ClaimAssist never contacts an insurer.</p></details></div><a class="button primary" href="#review">Review a claim →</a></section>
+</div><footer>ClaimAssist <span>Independent educational prototype · Not affiliated with any insurer or Beshak.</span></footer>
+</main></div><div id="toast" role="status"></div><script src="app.js"></script></body></html>
