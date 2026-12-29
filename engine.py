@@ -221,7 +221,7 @@ def policy_rank(url):
     if any(word in path for word in ("prospectus", "brochure", "productlist", "premium-chart")):
         return -50
     score = 0
-    if any(word in path for word in ("policy-word", "policy_word", "policyword", "wording", "-pw.", "_pw.", "policy")):
+    if any(word in path for word in ("policy-word", "policy_word", "policyword", "wording", "-pw.", "_pw.", "policy", "terms-and-conditions", "terms-%26-conditions")):
         score += 12
     if ".pdf" in path:
         score += 8
@@ -249,7 +249,7 @@ def search_policy(details, broaden=True):
     if plan:
         queries.append(f"{plan} health insurance policy wording PDF")
         if broaden:
-            queries.append(f"{plan} policy wording downloads official insurer")
+            queries.append(f'"{plan}" policy terms and conditions PDF downloads archived policy wording')
     found = {}
     failures = 0
     for query in dict.fromkeys(queries):
@@ -284,6 +284,10 @@ def search_policy(details, broaden=True):
             score += 50
         if product and filename_stem == product:
             score += 80
+        if ".pdf" in path and any(x in path for x in ("wording", "terms", "-pw.", "_pw.")):
+            score += 90
+        if any(x in path for x in ("usage-guide", "blog/", "prospectus", "brochure")):
+            score -= 100
         return score
 
     ranked = sorted(found, key=relevance, reverse=True)
@@ -411,7 +415,7 @@ def matches_plan(doc, plan, uin):
         return False
     title = normalized(opening)
     wording = ("policy wording" in title or "policy terms and conditions" in title
-               or "policy conditions" in title)
+               or "policy terms & conditions" in title or "policy conditions" in title)
     if not wording and (uploaded or not any(
         token in path for token in ("policy-wording", "policy_wording", "policywording", "-pw.", "_pw.")
     )):
@@ -454,6 +458,73 @@ def retrieve_policies(details, deadline, candidate_urls=None):
         if len(documents) >= 3:
             break
     return documents
+
+
+def retrieve_indexed_text(details, urls):
+    """Retrieve public PDF text through Tavily when a direct PDF download fails.
+    Indexed text is not a verified copy of the PDF and has no reliable page numbers.
+    """
+    domain = official_domain(details)
+    key = get_secret("TAVILY_API_KEY")
+    if not key:
+        return []
+    candidates = [u for u in dict.fromkeys(urls)
+                  if is_official(u) and ".pdf" in urlparse(u).path.lower()
+                  and policy_rank(u) >= 0
+                  and (not domain or (urlparse(u).hostname or "") == domain
+                       or (urlparse(u).hostname or "").endswith("." + domain))][:3]
+    if not candidates:
+        return []
+    try:
+        response = requests.post(
+            "https://api.tavily.com/extract",
+            headers={"Authorization": "Bearer " + key},
+            json={"urls": candidates, "extract_depth": "basic", "format": "text", "timeout": 15},
+            timeout=(6, 22), allow_redirects=False)
+        response.raise_for_status()
+        results = response.json().get("results", [])
+    except Exception as exc:
+        log_provider_error("Tavily Extract", exc)
+        return []
+    documents = []
+    for item in results:
+        url, raw = item.get("url"), item.get("raw_content")
+        if url not in candidates or not isinstance(raw, str) or len(raw) < 500:
+            continue
+        words = raw[:500000].split()
+        # Internal segments are not PDF pages.
+        segments = {i//350+1: " ".join(words[i:i+400]) for i in range(0, len(words), 350)}
+        doc = {"url": url, "pages": segments, "source_kind": "indexed"}
+        if matches_plan(doc, details.get("plan"), details.get("uin")):
+            documents.append(doc)
+    return documents[:2]
+
+
+def case_fact_summary(details):
+    fields = [("Product", "plan"), ("Insurer", "insurer"),
+              ("Rejection reason", "rejection_reason"),
+              ("First policy date", "first_policy_date"),
+              ("Hospitalisation date", "hospitalization_date"),
+              ("Policy UIN", "uin")]
+    lines = []
+    for label, key in fields:
+        value = details.get(key)
+        lines.append(f"{label}: {str(value)[:250] if value else 'Not stated'}")
+    return "\n".join(lines)
+
+
+def conditional_review_guidance(details):
+    reason = normalized(details.get("rejection_reason"))
+    if any(x in reason for x in ("disclos", "misrepresent", "fraud", "moratorium")):
+        return ("Check the actual disclosure, continuity and any applicable moratorium clause. "
+                "Ask whether the insurer alleges established fraud or merely non-disclosure; "
+                "the policy wording and applicable rules must be confirmed.")
+    if any(x in reason for x in ("waiting", "pre-existing", "pre existing", "ped", "exclusion")):
+        return ("Compare the first uninterrupted coverage date with the hospitalisation date, "
+                "then check the applicable waiting period, any portability credits, exclusions and endorsements. "
+                "A renewal date alone does not establish total coverage duration.")
+    return ("Request the exact rejection clause and compare its conditions and exceptions with the "
+            "documented claim facts. Do not assume the denial is correct merely because it was issued.")
 
 
 def retrieval_terms(details):
@@ -510,14 +581,15 @@ def source_candidates(documents, details):
                 if any(abs(start - prev) < 20 for prev in chosen):
                     continue
                 chosen.append(start)
-                key = f"S{d}P{page}W{start}"
-                chunks[key] = {"page": page, "quote": quote, "source": doc["url"],
+                indexed = doc.get("source_kind") == "indexed"
+                key = f"S{d}{'T' if indexed else 'P'}{page}W{start}"
+                chunks[key] = {"page": None if indexed else page, "quote": quote, "source": doc["url"],
                                "source_kind": doc.get("source_kind", "official"),
                                "source_label": doc.get("label", "")}
                 surrounding = " ".join(words[max(0, start-12):start+65])
                 chunks[key]["context_text"] = surrounding
                 context.append(
-                    f"EXCERPT {key} (PDF page {page}): {quote}\n"
+                    f"EXCERPT {key} ({'indexed text, no PDF page' if indexed else f'PDF page {page}'}): {quote}\n"
                     f"Nearby text (context only): {surrounding}"
                 )
                 if len(chosen) >= 2:
@@ -575,8 +647,11 @@ def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, po
     documents = []
     candidate_urls = []
 
-    def case_insufficient(reason):
+    def case_insufficient(reason, status="policy_unverified"):
         result = insufficient(reason)
+        result["review_status"] = status
+        result["claim_facts"] = case_fact_summary(details)
+        result["explanation"] += "\n\nWhat the letter says:\n" + result["claim_facts"] + "\n\nWhat to check next: " + conditional_review_guidance(details)
         records = supporting_records(details)
         result["documents_to_collect"] = records
         result["next_steps"].append("Documents to collect: " + "; ".join(records) + ".")
@@ -586,6 +661,8 @@ def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, po
                     "type": "Uploaded policy wording; not established as applicable",
                     "label": doc.get("label", "Uploaded PDF"), "source_kind": "uploaded",
                 })
+            elif doc.get("source_kind") == "indexed":
+                result["supporting_documents"].append({"type":"Indexed official text — PDF not verified", "url":doc["url"],"source_kind":"indexed"})
             else:
                 result["supporting_documents"].append({
                     "type": "Candidate wording; not verified as support for the verdict",
@@ -613,7 +690,7 @@ def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, po
         uin = ""
     details["uin"] = uin
     if not plan and not uin:
-        return case_insufficient("The exact insurance product or UIN was not identified in the letter.")
+        return case_insufficient("The exact insurance product or UIN was not identified in the letter.", "missing_claim_facts")
     if policy_mode == "upload":
         doc = uploaded_policy(policy_pdf, policy_filename)
         if not matches_plan(doc, plan, uin):
@@ -626,7 +703,10 @@ def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, po
         candidate_urls.append(url)
         doc = read_policy(url, deadline)
         if not doc or not doc.get("pages"):
-            return case_insufficient("The supplied official PDF link could not be downloaded by the server. Open it in your browser, download the public policy wording, and retry using PDF upload.")
+            fallback = retrieve_indexed_text(details, [url])
+            if not fallback:
+                return case_insufficient("The supplied official PDF link could not be downloaded by the server. Open it in your browser, download the public policy wording, and retry using PDF upload.")
+            doc = fallback[0]
         domain = official_domain(details)
         host = urlparse(doc["url"]).hostname or ""
         if domain and not (host == domain or host.endswith("." + domain)):
@@ -640,10 +720,13 @@ def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, po
         except RuntimeError:
             return case_insufficient("The policy search service is unavailable. Use an official policy PDF link or upload the public wording and retry.")
         if not documents:
+            documents = retrieve_indexed_text(details, candidate_urls)
+        if not documents:
             return case_insufficient("No readable official policy wording could be matched on the server. See candidate links under Policy evidence; try the direct link or download the public wording in your browser and upload it.")
     chunks, context = source_candidates(documents, details)
     if not chunks:
         return case_insufficient("The downloaded policy did not provide readable, relevant passages to verify.")
+    indexed_only = all(doc.get("source_kind") == "indexed" for doc in documents)
     # Context is bounded during candidate construction; every ID is present.
     prompt = (
         """You are an independent Indian health insurance claim review assistant.
@@ -653,6 +736,8 @@ Never assume missing dates, portability, continuity, fraud, endorsements or wait
 Distinguish non-disclosure from established fraud, PED waiting from specific-disease waiting.
 Where the first policy date is missing, do not assume the waiting period has not expired.
 If policy versions differ, explicitly identify uncertainty; do not merge conflicting provisions.
+Indexed source text is incomplete and not directly verified against a PDF. Never invent PDF page references.
+For indexed text, make any assessment strictly conditional and do not conclude unless the operative rule is directly present.
 If no source supports a relevant conclusion, use Insufficient information.
 The verdict ALWAYS describes the INSURER'S REJECTION, never the validity of the customer's claim.
 - Likely challengeable: the stated rejection appears unsupported by the applicable evidence, conditional on missing facts.
@@ -714,6 +799,8 @@ LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
     if not evidence:
         return case_insufficient("No verified source passage was selected for this assessment.")
     explanation = str(result.get("explanation") or "")
+    if indexed_only:
+        explanation += "\n\nSource limitation: the insurer PDF could not be downloaded directly. This provisional review uses indexed text from the official URL; pagination, completeness and applicable version are unverified. Upload the official policy PDF before relying on the assessment."
     if policy_mode == "upload":
         explanation += "\n\nDocument provenance: evidence comes from the uploaded PDF. Its authenticity and applicability have not been independently confirmed."
     if not uin:
@@ -729,11 +816,15 @@ LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
         if item.get("source_kind") == "uploaded":
             sources.append({"type": "User-supplied policy wording", "label": item.get("source_label"),
                             "source_kind": "uploaded"})
+        elif item.get("source_kind") == "indexed":
+            sources.append({"type": "Indexed official policy text — PDF not independently verified", "url": source, "source_kind": "indexed"})
         else:
             sources.append({"type": "Retrieved policy wording (confirm applicable version)",
                             "url": source, "source_kind": "official"})
     return {
         "verdict":result["verdict"], "explanation":explanation, "evidence":evidence,
+        "review_status": "indexed_provisional" if indexed_only else ("more_evidence_needed" if result["verdict"] == "Insufficient information" else "policy_reviewed"),
+        "claim_facts": case_fact_summary(details),
         "next_steps":steps, "supporting_documents":sources, "documents_to_collect":records,
         "policy_mode": policy_mode,
         "appeal_message":str(result.get("appeal_message") or insufficient("")["appeal_message"])
