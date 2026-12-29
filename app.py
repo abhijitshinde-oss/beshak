@@ -51,6 +51,30 @@ def extract_letter(event):
         raise ValueError("Provide a readable rejection letter of 50 to 25,000 characters.")
     return text.strip()
 
+def extract_policy_input(event):
+    mode = event.get("policy_mode", "auto")
+    if mode == "auto":
+        return {"policy_mode": "auto"}
+    if mode == "link":
+        url = event.get("policy_url", "")
+        if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+            raise ValueError("Provide an official policy PDF link.")
+        return {"policy_mode": "link", "policy_url": url.strip()}
+    if mode == "upload":
+        encoded = event.get("policy_pdf", "")
+        if not isinstance(encoded, str) or not encoded or len(encoded) > 20_000_004:
+            raise ValueError("Use a public policy wording PDF under 15 MB.")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except Exception:
+            raise ValueError("The uploaded policy PDF could not be decoded.") from None
+        if len(data) > 15_000_000 or not data.startswith(b"%PDF"):
+            raise ValueError("Use a public policy wording PDF under 15 MB.")
+        return {"policy_mode": "upload", "policy_pdf": data,
+                "policy_filename": str(event.get("policy_filename") or "policy.pdf")[:100]}
+    raise ValueError("Choose an available policy source method.")
+
+
 def admit_request():
     now = time.monotonic()
     recent = [t for t in st.session_state.attempts if now-t < 60]
@@ -75,14 +99,17 @@ if isinstance(event, dict) and isinstance(event.get("id"), str) and event["id"] 
     if event.get("action") == "review":
         try:
             text = extract_letter(event)
+            policy_input = extract_policy_input(event)
             admit_request()
-            report = analyse_claim(text)
+            report = analyse_claim(text, **policy_input)
             if not isinstance(report, dict) or not isinstance(report.get("verdict"), str):
                 raise RuntimeError("Invalid response")
             st.session_state.report = report
         except ValueError as exc:
             # Input validation messages only; provider errors are not exposed.
-            known = ("Confirm that", "Use a PDF", "This PDF", "Provide a readable", "Please wait", "The free review")
+            known = ("Confirm that", "Use a PDF", "This PDF", "Provide a readable", "Please wait", "The free review",
+                     "Provide an official policy", "Use a public policy", "The uploaded policy",
+                     "Choose an available policy", "Use an HTTPS link")
             st.session_state.error = str(exc) if str(exc).startswith(known) else "The review could not be completed. Please try again."
         except Exception:
             st.session_state.error = "The review could not be completed. The free AI quota or policy source may be temporarily unavailable. Please try again later."

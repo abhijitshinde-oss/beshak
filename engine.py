@@ -287,10 +287,7 @@ def search_policy(details, broaden=True):
         return score
 
     ranked = sorted(found, key=relevance, reverse=True)
-    print("[DEBUG] Search candidates:", len(ranked), flush=True)
-    for u in ranked:
-        print("[DEBUG] Candidate:", urlparse(u).hostname,
-              urlparse(u).path.rsplit("/", 1)[-1], flush=True)
+    LOGGER.warning("Policy search returned %d approved candidates", len(ranked))
     return ranked
 
 
@@ -332,6 +329,8 @@ def fetch_public(url, deadline):
                 url = urljoin(url, response.headers.get("Location", ""))
                 continue
             if response.status_code != 200:
+                LOGGER.warning("Policy download failed: host=%s status=%s",
+                               urlparse(url).hostname, response.status_code)
                 return None
             kind = response.headers.get("Content-Type", "").lower()
             if kind and not any(x in kind for x in ("pdf", "html", "octet-stream", "text/plain")):
@@ -379,19 +378,43 @@ def read_policy(url, deadline):
                 return None
             pages = {i + 1: page.get_text(sort=True) for i, page in enumerate(pdf) if i < 180}
         return {"url": url, "pages": pages}
-    except (requests.RequestException, ValueError, RuntimeError, OSError):
+    except (requests.RequestException, ValueError, RuntimeError, OSError) as exc:
+        LOGGER.warning("Policy read failed: host=%s error=%s", urlparse(url).hostname,
+                       type(exc).__name__)
         return None
+
+
+def uploaded_policy(data, filename):
+    """Read a public policy wording supplied by the user; no network access."""
+    if not isinstance(data, bytes) or not data.startswith(b"%PDF") or len(data) > 15_000_000:
+        raise ValueError("Use a public policy wording PDF under 15 MB.")
+    safe_name = re.sub(r"[^A-Za-z0-9 ._-]", "_", str(filename or "policy.pdf"))[:100]
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as pdf:
+            if pdf.is_encrypted or len(pdf) > 180:
+                raise ValueError()
+            pages = {i + 1: page.get_text(sort=True) for i, page in enumerate(pdf)}
+        if not any(text.strip() for text in pages.values()):
+            raise ValueError()
+    except Exception:
+        raise ValueError("The uploaded policy PDF is encrypted, scanned, unreadable or exceeds 180 pages.") from None
+    return {"url": "Uploaded public policy PDF: " + safe_name,
+            "pages": pages, "source_kind": "uploaded", "label": safe_name}
 
 
 def matches_plan(doc, plan, uin):
     pages = doc.get("pages", {})
     opening = " ".join(pages.get(i, "") for i in range(1, 9))
     path = urlparse(doc["url"]).path.lower()
-    if policy_rank(doc["url"]) < 0:
+    uploaded = doc.get("source_kind") == "uploaded"
+    if not uploaded and policy_rank(doc["url"]) < 0:
         return False
-    if "policy wording" not in normalized(opening) and not any(
+    title = normalized(opening)
+    wording = ("policy wording" in title or "policy terms and conditions" in title
+               or "policy conditions" in title)
+    if not wording and (uploaded or not any(
         token in path for token in ("policy-wording", "policy_wording", "policywording", "-pw.", "_pw.")
-    ):
+    )):
         return False
     uin = clean_uin(uin)
     if uin and compact(uin) not in compact(" ".join(pages.values())):
@@ -400,8 +423,10 @@ def matches_plan(doc, plan, uin):
     return bool((name and name in compact(opening)) or (uin and not name))
 
 
-def retrieve_policies(details, deadline):
+def retrieve_policies(details, deadline, candidate_urls=None):
     urls = search_policy(details)
+    if candidate_urls is not None:
+        candidate_urls.extend(urls[:12])
     queue = list(urls[:12])
     seen, documents = set(), []
     while queue and len(seen) < 18 and time.monotonic() < deadline:
@@ -410,18 +435,13 @@ def retrieve_policies(details, deadline):
             continue
         seen.add(url)
         doc = read_policy(url, deadline)
-        print("[DEBUG] PDF download:", bool(doc),
-              "Pages:", len(doc.get("pages", {})) if doc else 0,
-              flush=True)
-        if doc and doc.get("pages"):
-            print("[DEBUG] Product match:",
-                  matches_plan(doc, details.get("plan"),
-                               details.get("uin")),
-                  flush=True)
         if not doc:
+            LOGGER.warning("Could not retrieve policy candidate from %s", urlparse(url).hostname)
             continue
         if doc.get("links"):
             queue = [u for u in doc["links"] if u not in seen] + queue
+            if candidate_urls is not None:
+                candidate_urls.extend(doc["links"])
             continue
         domain = official_domain(details)
         host = urlparse(doc["url"]).hostname or ""
@@ -491,7 +511,9 @@ def source_candidates(documents, details):
                     continue
                 chosen.append(start)
                 key = f"S{d}P{page}W{start}"
-                chunks[key] = {"page": page, "quote": quote, "source": doc["url"]}
+                chunks[key] = {"page": page, "quote": quote, "source": doc["url"],
+                               "source_kind": doc.get("source_kind", "official"),
+                               "source_label": doc.get("label", "")}
                 surrounding = " ".join(words[max(0, start-12):start+35])
                 context.append(
                     f"EXCERPT {key} (PDF page {page}): {quote}\n"
@@ -538,13 +560,19 @@ def insufficient(reason, next_steps=None):
         ),
     }
 
-def analyse_claim(letter):
+def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, policy_filename=""):
+    """Review a rejection using automatic, official-link, or uploaded public wording."""
+    if policy_mode not in ("auto", "link", "upload"):
+        raise ValueError("Choose an available policy source method.")
     if not isinstance(letter, str) or not letter.strip():
         return insufficient("Please provide the rejection letter.")
-    if len(letter) > 16000:
+    if len(letter) > 25000:
         return insufficient("The letter is too long. Provide the relevant rejection text, without personal identifiers.")
     details = extract_details(letter)
+    if not isinstance(details, dict):
+        return insufficient("The policy information could not be extracted.")
     documents = []
+    candidate_urls = []
 
     def case_insufficient(reason):
         result = insufficient(reason)
@@ -552,13 +580,28 @@ def analyse_claim(letter):
         result["documents_to_collect"] = records
         result["next_steps"].append("Documents to collect: " + "; ".join(records) + ".")
         for doc in documents:
-            result["supporting_documents"].append({
-                "type": "Candidate policy wording; not verified as support for the verdict",
-                "url": doc["url"],
-            })
-            result["next_steps"].append(
-                "Candidate wording (not confirmed as applicable): " + doc["url"]
-            )
+            if doc.get("source_kind") == "uploaded":
+                result["supporting_documents"].append({
+                    "type": "Uploaded policy wording; not established as applicable",
+                    "label": doc.get("label", "Uploaded PDF"), "source_kind": "uploaded",
+                })
+            else:
+                result["supporting_documents"].append({
+                    "type": "Candidate wording; not verified as support for the verdict",
+                    "url": doc["url"], "source_kind": "official",
+                })
+        known = {d.get("url") for d in result["supporting_documents"]}
+        for url in dict.fromkeys(candidate_urls):
+            if is_official(url) and url not in known:
+                result["supporting_documents"].append({
+                    "type": "Search result — not downloaded or verified",
+                    "url": url, "source_kind": "candidate",
+                })
+            if len(result["supporting_documents"]) >= 8:
+                break
+        if policy_mode != "upload":
+            result["next_steps"].append("If the insurer PDF opens in your browser, download the public wording and retry using the policy PDF upload option.")
+        result["policy_mode"] = policy_mode
         return result
 
     deadline = time.monotonic() + 85
@@ -570,12 +613,33 @@ def analyse_claim(letter):
     details["uin"] = uin
     if not plan and not uin:
         return case_insufficient("The exact insurance product or UIN was not identified in the letter.")
-    try:
-        documents = retrieve_policies(details, deadline)
-    except RuntimeError:
-        return case_insufficient("The policy search service is unavailable. Please try again later.")
-    if not documents:
-        return case_insufficient("No readable official policy wording could be matched to the named product and any supplied UIN. Provide the issued policy schedule or exact UIN, and retry.")
+    if policy_mode == "upload":
+        doc = uploaded_policy(policy_pdf, policy_filename)
+        if not matches_plan(doc, plan, uin):
+            return case_insufficient("The uploaded PDF could not be matched to the named product or supplied UIN, or does not identify itself as policy wording.")
+        documents = [doc]
+    elif policy_mode == "link":
+        url = urldefrag(str(policy_url or "").strip())[0]
+        if not is_official(url):
+            raise ValueError("Use an HTTPS link on a supported official insurer domain.")
+        candidate_urls.append(url)
+        doc = read_policy(url, deadline)
+        if not doc or not doc.get("pages"):
+            return case_insufficient("The supplied official PDF link could not be downloaded by the server. Open it in your browser, download the public policy wording, and retry using PDF upload.")
+        domain = official_domain(details)
+        host = urlparse(doc["url"]).hostname or ""
+        if domain and not (host == domain or host.endswith("." + domain)):
+            return case_insufficient("The supplied PDF is hosted by a different insurer than the one named in the letter.")
+        if not matches_plan(doc, plan, uin):
+            return case_insufficient("The linked PDF does not match the named policy or supplied UIN.")
+        documents = [doc]
+    else:
+        try:
+            documents = retrieve_policies(details, deadline, candidate_urls)
+        except RuntimeError:
+            return case_insufficient("The policy search service is unavailable. Use an official policy PDF link or upload the public wording and retry.")
+        if not documents:
+            return case_insufficient("No readable official policy wording could be matched on the server. See candidate links under Policy evidence; try the direct link or download the public wording in your browser and upload it.")
     chunks, context = source_candidates(documents, details)
     if not chunks:
         return case_insufficient("The downloaded policy did not provide readable, relevant passages to verify.")
@@ -629,6 +693,8 @@ LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
     if not evidence:
         return case_insufficient("No verified source passage was selected for this assessment.")
     explanation = str(result.get("explanation") or "")
+    if policy_mode == "upload":
+        explanation += "\n\nDocument provenance: evidence comes from the uploaded PDF. Its authenticity and applicability have not been independently confirmed."
     if not uin:
         explanation += "\n\nProvisional assessment: the letter does not specify a verified policy UIN. The retrieved wording may not be the exact version applicable to this claim."
     steps = result.get("next_steps")
@@ -636,10 +702,18 @@ LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
         steps = ["Confirm the applicable policy version and ask the insurer to clarify the relevant clause."]
     records = supporting_records(details)
     steps = steps + ["Documents to collect: " + "; ".join(records) + "."]
-    sources = [{"type": "Retrieved policy wording (version to confirm if UIN absent)",
-                "url": url} for url in dict.fromkeys(item["source"] for item in evidence)]
+    sources = []
+    for source in dict.fromkeys(item["source"] for item in evidence):
+        item = next(item for item in evidence if item["source"] == source)
+        if item.get("source_kind") == "uploaded":
+            sources.append({"type": "User-supplied policy wording", "label": item.get("source_label"),
+                            "source_kind": "uploaded"})
+        else:
+            sources.append({"type": "Retrieved policy wording (confirm applicable version)",
+                            "url": source, "source_kind": "official"})
     return {
         "verdict":result["verdict"], "explanation":explanation, "evidence":evidence,
         "next_steps":steps, "supporting_documents":sources, "documents_to_collect":records,
+        "policy_mode": policy_mode,
         "appeal_message":str(result.get("appeal_message") or insufficient("")["appeal_message"])
     }
