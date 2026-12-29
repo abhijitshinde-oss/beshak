@@ -283,7 +283,7 @@ def search_policy(details, broaden=True):
         if product and product in compact(path):
             score += 50
         if product and filename_stem == product:
-            score += 80
+            score += 140
         if ".pdf" in path and any(x in path for x in ("wording", "terms", "-pw.", "_pw.")):
             score += 90
         if any(x in path for x in ("usage-guide", "blog/", "prospectus", "brochure")):
@@ -497,7 +497,7 @@ def retrieve_indexed_text(details, urls):
         doc = {"url": url, "pages": segments, "source_kind": "indexed"}
         if matches_plan(doc, details.get("plan"), details.get("uin")):
             documents.append(doc)
-    return documents[:2]
+    return sorted(documents, key=lambda d: candidates.index(d["url"]))[:3]
 
 
 def case_fact_summary(details):
@@ -555,6 +555,62 @@ def page_score(text, terms):
     return sum(weight * min(max(text.count(term), text_compact.count(compact(term))), 3)
                for term, weight in terms.items() if compact(term))
 
+def excerpt_score(quote, terms):
+    score = page_score(quote, terms)
+    if not score:
+        return 0
+    # Prefer an operative condition, duration or exception rather than a heading.
+    q = normalized(quote)
+    if re.search(r"\b(?:shall|must|excluded|covered|payable|unless|until|except|after|within|not cover)\b", q):
+        score += 5
+    if re.search(r"\b(?:[0-9]+|thirty|sixty|twenty|twelve|six)\s*[-– ]?\s*(?:months?|days?|years?)\b", q):
+        score += 6
+    return score
+
+
+def evidence_item(item, quote=None):
+    out = {k:v for k,v in item.items() if k != "context_text"}
+    if isinstance(quote, str):
+        quote = " ".join(quote.split())
+        if 8 <= len(quote.split()) <= 25 and quote in item.get("context_text", item["quote"]):
+            out["quote"] = quote
+    clause = re.search(r"\b(?:Excl\s*0?[0-9]{1,2})\b", out["quote"], re.I)
+    out["clause"] = clause.group(0) if clause else "Not identified"
+    return out
+
+
+def candidate_passages(chunks, details):
+    """Exact source snippets that are NOT established as supporting a verdict."""
+    terms = retrieval_terms(details)
+    ranked = []
+    for item in chunks.values():
+        words = item.get("context_text", item["quote"]).split()
+        windows = [" ".join(words[i:i+25]) for i in range(max(1, len(words)-24))]
+        if not windows:
+            continue
+        best = max(windows, key=lambda q: excerpt_score(q, terms))
+        item = evidence_item(item, best)
+        score = excerpt_score(item["quote"], terms)
+        if score > 0:
+            ranked.append((score, item))
+    ranked.sort(key=lambda pair: -pair[0])
+    output, seen = [], set()
+    for _, item in ranked:
+        key = (item["source"], item["page"], item["quote"])
+        if key in seen:
+            continue
+        if any(item["source"] == old["source"] and
+               len(set(normalized(item["quote"]).split()) & set(normalized(old["quote"]).split()))
+               >= 0.7*min(len(set(normalized(item["quote"]).split())),len(set(normalized(old["quote"]).split())))
+               for old in output):
+            continue
+        seen.add(key)
+        output.append(item)
+        if len(output) >= 4:
+            break
+    return output
+
+
 def source_candidates(documents, details):
     """Build a compact prompt with exact PDF excerpts and surrounding context."""
     terms = retrieval_terms(details)
@@ -572,7 +628,7 @@ def source_candidates(documents, details):
             windows = []
             for start in range(0, len(words), 10):
                 quote = " ".join(words[start:start + 23])
-                score = page_score(quote, terms)
+                score = excerpt_score(quote, terms)
                 if len(quote.split()) >= 8 and score:
                     windows.append((score, start, quote))
             windows.sort(key=lambda item: (-item[0], item[1]))
@@ -646,11 +702,15 @@ def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, po
         return insufficient("The policy information could not be extracted.")
     documents = []
     candidate_urls = []
+    chunks = {}
 
     def case_insufficient(reason, status="policy_unverified"):
         result = insufficient(reason)
         result["review_status"] = status
         result["claim_facts"] = case_fact_summary(details)
+        result["candidate_evidence"] = candidate_passages(chunks, details)
+        if result["candidate_evidence"]:
+            result["review_status"] = "more_evidence_needed"
         result["explanation"] += "\n\nWhat the letter says:\n" + result["claim_facts"] + "\n\nWhat to check next: " + conditional_review_guidance(details)
         records = supporting_records(details)
         result["documents_to_collect"] = records
@@ -749,6 +809,8 @@ Do not assert payment is guaranteed or that a policy version is applicable witho
 Explain the relevant elapsed period when known. Mention the applicable version is unconfirmed if UIN absent.
 Select existing EXCERPT IDs for evidence; each must directly support your reasoning.
 Select up to four distinct, directly relevant excerpts, including multiple clauses from one source if needed.
+Even when a missing fact or version prevents a final assessment, select excerpts that explain the missing condition.
+Use the exact EXCERPT ID strings shown; never invent an ID or cite a page instead of its ID.
 For each selected ID return evidence_quotes mapping that ID to an exact consecutive 8–25 word quotation from its Nearby text,
 containing the operative rule, duration, condition or exception (rather than only a heading).
 Do not use ellipses or paraphrase in quotations. If the excerpt does not substantiate the statement, select another.
@@ -765,39 +827,30 @@ evidence_quotes (object mapping selected IDs to exact quotations), next_steps (a
 LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
         + "\nPOLICY DOCUMENT CONTEXT AND SELECTABLE EXCERPTS:\n" + context
     )
-    result = ask_ai(prompt)
     allowed = {"Likely justified", "Likely challengeable", "Insufficient information"}
-    if result.get("verdict") not in allowed:
-        return case_insufficient("The AI response did not contain a valid assessment.")
-    ids = result.get("evidence_ids", [])
-    if not isinstance(ids, list):
-        return case_insufficient("No reliable supporting policy evidence was selected.")
-    evidence = []
+
+    def valid_selection(result):
+        ids = result.get("evidence_ids", [])
+        return (result.get("verdict") in allowed and isinstance(ids, list) and bool(ids)
+                and all(isinstance(key, str) and key in chunks for key in ids))
+
+    result = ask_ai(prompt)
+    if not valid_selection(result):
+        # Model output may omit IDs when uncertain. One bounded repair attempt.
+        try:
+            repaired = ask_ai(prompt + "\n\nRETRY: return the exact IDs of passages relevant to the claim, even if your verdict is Insufficient information. Valid IDs: " + ", ".join(chunks))
+            if valid_selection(repaired):
+                result = repaired
+        except RuntimeError:
+            pass
+    if not valid_selection(result):
+        partial = case_insufficient("Relevant policy text was retrieved, but a passage supporting a reliable verdict could not be selected. Review the retrieved candidate quotations in Policy evidence.", "more_evidence_needed")
+        return partial
+    ids = result["evidence_ids"]
     quotes = result.get("evidence_quotes")
     if not isinstance(quotes, dict):
         quotes = {}
-    seen = set()
-    for key in ids:
-        if not isinstance(key, str) or key not in chunks:
-            return case_insufficient("The assessment referred to an unverified policy excerpt.")
-        item = dict(chunks[key])
-        surrounding = item.pop("context_text", item["quote"])
-        quote = quotes.get(key)
-        if isinstance(quote, str):
-            quote = " ".join(quote.split())
-            if 8 <= len(quote.split()) <= 25 and quote in surrounding:
-                item["quote"] = quote
-        if key in seen:
-            continue
-        seen.add(key)
-        if len(evidence) >= 4:
-            break
-        # Only original extracted PDF words are shared with the user.
-        # Clause numbers are shown only if literally present in the excerpt.
-        clause = re.search(r"\b(?:Excl\s*0?[0-9]{1,2})\b", item["quote"], re.I)
-        evidence.append({"clause":clause.group(0) if clause else "See cited PDF page", **item})
-    if not evidence:
-        return case_insufficient("No verified source passage was selected for this assessment.")
+    evidence = [evidence_item(chunks[key], quotes.get(key)) for key in list(dict.fromkeys(ids))[:4]]
     explanation = str(result.get("explanation") or "")
     if indexed_only:
         explanation += "\n\nSource limitation: the insurer PDF could not be downloaded directly. This provisional review uses indexed text from the official URL; pagination, completeness and applicable version are unverified. Upload the official policy PDF before relying on the assessment."
