@@ -9,7 +9,8 @@ import os
 import re
 import time
 import unicodedata
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, urldefrag
+from html.parser import HTMLParser
 
 import pymupdf
 import requests
@@ -179,76 +180,236 @@ Do not invent missing dates, facts or identifiers. Do not extract personal ident
 LETTER:\n""" + letter
     )
 
-def search_policy(details):
-    plan = str(details.get("plan") or "").strip()[:140]
-    uin = str(details.get("uin") or "").strip()
-    if not plan:
+# Normalize only recognized insurer-brand prefixes. Keep product variants intact.
+BRANDS = {
+    "star health": "starhealth.in", "hdfc ergo": "hdfcergo.com",
+    "care health insurance": "careinsurance.com", "care health": "careinsurance.com",
+    "niva bupa": "nivabupa.com", "icici lombard": "icicilombard.com",
+    "tata aig": "tataaig.com", "manipalcigna": "manipalcigna.com",
+    "acko": "acko.com", "aditya birla": "adityabirlacapital.com",
+    "sbi general": "sbigeneral.in", "royal sundaram": "royalsundaram.in",
+    "bajaj allianz": "bajajallianz.com", "bajaj general": "bajajgeneralinsurance.com",
+    "liberty general": "libertyinsurance.in", "go digit": "godigit.com",
+    "new india assurance": "newindia.co.in", "future generali": "futuregenerali.in",
+}
+
+
+def product_name(plan, insurer=""):
+    name = str(plan or "").strip()[:140]
+    for brand in sorted(BRANDS, key=len, reverse=True):
+        name = re.sub(r"^" + re.escape(brand) + r"\s+",
+                      "", name, flags=re.I)
+        name = re.sub(r"\s*\(" + re.escape(brand) + r"\)\s*$",
+                      "", name, flags=re.I)
+    return name.strip() or str(plan or "").strip()[:140]
+
+
+def official_domain(details):
+    text = normalized(str(details.get("insurer") or "") + " " +
+                      str(details.get("plan") or ""))
+    return next((domain for brand, domain in BRANDS.items()
+                 if re.search(r"\b" + re.escape(brand) + r"\b", text)), None)
+
+
+def clean_uin(value):
+    result = re.sub(r"\s+", "", str(value or ""))
+    return result if re.fullmatch(r"[A-Za-z0-9]{8,35}", result) else ""
+
+
+def policy_rank(url):
+    path = urlparse(url).path.lower()
+    if any(word in path for word in ("prospectus", "brochure", "productlist", "premium-chart")):
+        return -50
+    score = 0
+    if any(word in path for word in ("policy-word", "policy_word", "policyword", "wording", "-pw.", "_pw.", "policy")):
+        score += 12
+    if ".pdf" in path:
+        score += 8
+    if "download" in path:
+        score += 2
+    return score
+
+
+def search_policy(details, broaden=True):
+    """Search by UIN and product independently; retain official HTML pages too."""
+    raw_plan = str(details.get("plan") or "").strip()[:140]
+    plan = product_name(raw_plan)
+    uin = clean_uin(details.get("uin"))
+    if not plan and not uin:
         return []
-    # Never send the letter, claim reference, diagnosis, name, or other details
-    # to web search. Only search using public product information.
-    uin = uin if re.fullmatch(r"[A-Za-z0-9]{8,35}", uin) else ""
-    query = f"{plan} {uin} health insurance official policy wording PDF"
     key = get_secret("TAVILY_API_KEY")
     if not key:
         raise RuntimeError("Tavily search credentials are not configured.")
     client = TavilyClient(api_key=key)
-    response = client.search(
-        query=query, max_results=10, search_depth="basic",
-        include_domains=list(OFFICIAL_DOMAINS),
-    )
-    found = []
-    for item in response.get("results", []):
-        url = item.get("url")
-        if isinstance(url, str) and is_official(url) and ".pdf" in urlparse(url).path.lower():
-            if url not in found:
-                found.append(url)
-    return found
+    domain = official_domain(details)
+    domains = [domain] if domain else list(OFFICIAL_DOMAINS)
+    queries = []
+    if uin:
+        queries.append(f"{uin} {plan} policy wording PDF")
+    if plan:
+        queries.append(f"{plan} health insurance policy wording PDF")
+        if broaden:
+            queries.append(f"{plan} policy wording downloads official insurer")
+    found = {}
+    failures = 0
+    for query in dict.fromkeys(queries):
+        try:
+            response = client.search(query=query, max_results=8,
+                                     search_depth="basic", include_domains=domains)
+        except Exception as error:
+            failures += 1
+            log_provider_error("Tavily", error)
+            continue
+        for item in response.get("results", []):
+            raw = item.get("url")
+            if not isinstance(raw, str):
+                continue
+            url = urldefrag(raw)[0]
+            if not is_official(url) or policy_rank(url) < 0:
+                continue
+            # A policy document hosted by the wrong insurer is not a match.
+            host = urlparse(url).hostname or ""
+            if domain and not (host == domain or host.endswith("." + domain)):
+                continue
+            found[url] = max(found.get(url, -1), policy_rank(url))
+    if not found and failures == len(set(queries)) and failures:
+        raise RuntimeError("Policy search service unavailable. Please retry later.")
+    return sorted(found, key=lambda u: found[u], reverse=True)
+
+
+class PolicyLinks(HTMLParser):
+    """Collect anchor targets and labels only, without executing page scripts."""
+    def __init__(self):
+        super().__init__()
+        self.href = None
+        self.label = []
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.href = dict(attrs).get("href")
+            self.label = []
+
+    def handle_data(self, data):
+        if self.href:
+            self.label.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.href:
+            self.links.append((self.href, " ".join(self.label)))
+            self.href, self.label = None, []
+
+
+def fetch_public(url, deadline):
+    """Download only HTTPS content on approved insurer domains."""
+    for _ in range(4):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not is_official(url):
+            return None
+        with requests.get(
+            url, timeout=min(12, remaining), stream=True,
+            allow_redirects=False,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ClaimAssist/2.0)"},
+        ) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                url = urljoin(url, response.headers.get("Location", ""))
+                continue
+            if response.status_code != 200:
+                return None
+            kind = response.headers.get("Content-Type", "").lower()
+            if kind and not any(x in kind for x in ("pdf", "html", "octet-stream", "text/plain")):
+                return None
+            limit = 18_000_000 if ("html" not in kind) else 2_000_000
+            data = bytearray()
+            for chunk in response.iter_content(65536):
+                data.extend(chunk)
+                if len(data) > limit or time.monotonic() > deadline:
+                    return None
+            return url, bytes(data)
+    return None
+
+
+def discover_policy_links(url, data):
+    parser = PolicyLinks()
+    parser.feed(data.decode("utf-8", errors="replace"))
+    ranked = {}
+    for href, label in parser.links:
+        target = urldefrag(urljoin(url, href))[0]
+        if not is_official(target) or target == url or policy_rank(target) < 0:
+            continue
+        term = normalized(label + " " + urlparse(target).path)
+        if not any(x in term for x in ("policy", "wording", "download")):
+            continue
+        if ".pdf" not in urlparse(target).path.lower() and "wording" not in term:
+            continue
+        score = policy_rank(target) + (10 if "wording" in term else 0)
+        ranked[target] = score
+    return sorted(ranked, key=ranked.get, reverse=True)[:8]
+
 
 def read_policy(url, deadline):
     try:
-        for _ in range(3):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not is_official(url):
+        fetched = fetch_public(url, deadline)
+        if not fetched:
+            return None
+        url, data = fetched
+        if not data.startswith(b"%PDF"):
+            if b"<" in data[:1000]:
+                return {"url": url, "pages": {}, "links": discover_policy_links(url, data)}
+            return None
+        with pymupdf.open(stream=data, filetype="pdf") as pdf:
+            if pdf.is_encrypted:
                 return None
-            with requests.get(
-                url, timeout=min(15, remaining), stream=True,
-                allow_redirects=False, headers={"User-Agent": "ClaimAssist educational prototype"},
-            ) as response:
-                if response.status_code in (301, 302, 303, 307, 308):
-                    url = urljoin(url, response.headers.get("Location", ""))
-                    continue
-                if response.status_code != 200:
-                    return None
-                data = bytearray()
-                for chunk in response.iter_content(65536):
-                    data.extend(chunk)
-                    if len(data) > 15_000_000 or time.monotonic() > deadline:
-                        return None
-                if not data.startswith(b"%PDF"):
-                    return None
-            with pymupdf.open(stream=bytes(data), filetype="pdf") as pdf:
-                if pdf.is_encrypted:
-                    return None
-                pages = {i + 1: p.get_text() for i, p in enumerate(pdf) if i < 150}
-            return {"url": url, "pages": pages}
+            pages = {i + 1: page.get_text(sort=True) for i, page in enumerate(pdf) if i < 180}
+        return {"url": url, "pages": pages}
     except (requests.RequestException, ValueError, RuntimeError, OSError):
         return None
-    return None
+
 
 def matches_plan(doc, plan, uin):
-    opening = " ".join(doc["pages"].get(i, "") for i in range(1, 9))
+    pages = doc.get("pages", {})
+    opening = " ".join(pages.get(i, "") for i in range(1, 9))
     path = urlparse(doc["url"]).path.lower()
-    if any(word in path for word in ("prospectus", "productlist", "premium-chart", "brochure")):
+    if policy_rank(doc["url"]) < 0:
         return False
     if "policy wording" not in normalized(opening) and not any(
-        token in path for token in ("policy-wording", "policy_wording", "-pw.", "_pw.")
+        token in path for token in ("policy-wording", "policy_wording", "policywording", "-pw.", "_pw.")
     ):
         return False
-    if compact(plan) not in compact(opening):
+    uin = clean_uin(uin)
+    if uin and compact(uin) not in compact(" ".join(pages.values())):
         return False
-    if uin and compact(uin) not in compact(" ".join(doc["pages"].values())):
-        return False
-    return True
+    name = compact(product_name(plan))
+    return bool((name and name in compact(opening)) or (uin and not name))
+
+
+def retrieve_policies(details, deadline):
+    urls = search_policy(details)
+    queue = list(urls[:12])
+    seen, documents = set(), []
+    while queue and len(seen) < 18 and time.monotonic() < deadline:
+        url = queue.pop(0)
+        if url in seen:
+            continue
+        seen.add(url)
+        doc = read_policy(url, deadline)
+        if not doc:
+            continue
+        if doc.get("links"):
+            queue = [u for u in doc["links"] if u not in seen] + queue
+            continue
+        domain = official_domain(details)
+        host = urlparse(doc["url"]).hostname or ""
+        if domain and not (host == domain or host.endswith("." + domain)):
+            continue
+        if matches_plan(doc, details.get("plan"), details.get("uin")) and all(
+            previous["url"] != doc["url"] for previous in documents
+        ):
+            documents.append(doc)
+        if len(documents) >= 3:
+            break
+    return documents
+
 
 def retrieval_terms(details):
     reason = normalized(details.get("rejection_reason"))
@@ -264,13 +425,19 @@ def retrieval_terms(details):
     if any(s in reason for s in ("pre-existing", "pre existing", "ped", "diabet")):
         terms.update({"pre-existing disease": 10, "excl01": 9, "direct complications": 8, "continuous coverage": 5})
     if "waiting" in reason or "exclusion" in reason:
-        terms.update({"waiting period": 8, "excl02": 9, "specific waiting": 8})
+        terms.update({"waiting period": 9, "excl02": 8, "specific waiting": 8,
+                      "excl03": 9, "initial waiting": 10})
+    if any(x in reason for x in ("initial", "30 days", "first 30", "thirty days")):
+        terms.update({"30 days": 14, "thirty days": 14, "excl03": 15,
+                      "initial waiting period": 15, "accident": 6})
     terms.update({k:max(terms.get(k, 0), 2) for k in ("exclusion", "waiting period", "moratorium", "portability", "migration")})
     return terms
 
 def page_score(text, terms):
     text = normalized(text)
-    return sum(weight * min(text.count(term), 3) for term, weight in terms.items())
+    text_compact = compact(text)
+    return sum(weight * min(max(text.count(term), text_compact.count(compact(term))), 3)
+               for term, weight in terms.items() if compact(term))
 
 def source_candidates(documents, details):
     """Build a compact prompt with exact PDF excerpts and surrounding context."""
@@ -279,7 +446,7 @@ def source_candidates(documents, details):
     for d, doc in enumerate(documents, 1):
         ranked = sorted(doc["pages"].items(),
                         key=lambda pair: page_score(pair[1], terms), reverse=True)
-        selected = [pair for pair in ranked if page_score(pair[1], terms) > 0][:6]
+        selected = [pair for pair in ranked if page_score(pair[1], terms) > 0][:8]
         if not selected:
             continue
         intro = " ".join(doc["pages"].get(i, "") for i in range(1, 3))
@@ -310,11 +477,29 @@ def source_candidates(documents, details):
     return chunks, "\n".join(context)
 
 
+def supporting_records(details):
+    reason = normalized(details.get("rejection_reason"))
+    records = ["issued policy schedule and wording with UIN", "claim rejection letter"]
+    if any(x in reason for x in ("disclos", "misrepresent", "fraud", "moratorium")):
+        records += ["original signed proposal form", "renewal and continuity records",
+                    "medical records supporting the alleged prior condition"]
+    elif any(x in reason for x in ("waiting", "pre-existing", "pre existing", "exclusion", "ped")):
+        records += ["first policy inception and uninterrupted renewal records",
+                    "portability or migration records, if applicable",
+                    "discharge summary and diagnosis records"]
+    else:
+        records += ["claim form and submitted supporting records",
+                    "hospital discharge summary and relevant treatment records"]
+    return records
+
+
 def insufficient(reason, next_steps=None):
     return {
         "verdict": "Insufficient information",
         "explanation": reason,
         "evidence": [],
+        "supporting_documents": [],
+        "documents_to_collect": ["issued policy schedule with UIN", "claim rejection letter"],
         "next_steps": next_steps or [
             "Confirm the exact policy name, UIN and policy wording applicable on the hospitalisation date.",
             "Ask the insurer to identify the specific rejection clause and explain how it applies.",
@@ -334,27 +519,41 @@ def analyse_claim(letter):
     if len(letter) > 16000:
         return insufficient("The letter is too long. Provide the relevant rejection text, without personal identifiers.")
     details = extract_details(letter)
-    deadline = time.monotonic() + 65
-    plan = str(details.get("plan") or "").strip()
-    uin = str(details.get("uin") or "").strip()
-    if not plan:
-        return insufficient("The exact insurance product was not identified in the letter.")
-    if uin and not re.fullmatch(r"[A-Za-z0-9]{8,35}", uin):
-        uin = ""
     documents = []
-    for url in search_policy(details)[:6]:
-        if time.monotonic() > deadline:
-            break
-        doc = read_policy(url, deadline)
-        if doc and matches_plan(doc, plan, uin) and all(d["url"] != doc["url"] for d in documents):
-            documents.append(doc)
-        if len(documents) >= 2:
-            break
+
+    def case_insufficient(reason):
+        result = insufficient(reason)
+        records = supporting_records(details)
+        result["documents_to_collect"] = records
+        result["next_steps"].append("Documents to collect: " + "; ".join(records) + ".")
+        for doc in documents:
+            result["supporting_documents"].append({
+                "type": "Candidate policy wording; not verified as support for the verdict",
+                "url": doc["url"],
+            })
+            result["next_steps"].append(
+                "Candidate wording (not confirmed as applicable): " + doc["url"]
+            )
+        return result
+
+    deadline = time.monotonic() + 85
+    plan = str(details.get("plan") or "").strip()
+    uin = clean_uin(details.get("uin"))
+    # Do not let the model invent a UIN or use an identifier not stated in the letter.
+    if uin and compact(uin) not in compact(letter):
+        uin = ""
+    details["uin"] = uin
+    if not plan and not uin:
+        return case_insufficient("The exact insurance product or UIN was not identified in the letter.")
+    try:
+        documents = retrieve_policies(details, deadline)
+    except RuntimeError:
+        return case_insufficient("The policy search service is unavailable. Please try again later.")
     if not documents:
-        return insufficient("The applicable official policy wording could not be retrieved and matched to the named product.")
+        return case_insufficient("No readable official policy wording could be matched to the named product and any supplied UIN. Provide the issued policy schedule or exact UIN, and retry.")
     chunks, context = source_candidates(documents, details)
     if not chunks:
-        return insufficient("The downloaded policy did not provide readable, relevant passages to verify.")
+        return case_insufficient("The downloaded policy did not provide readable, relevant passages to verify.")
     # Context is bounded during candidate construction; every ID is present.
     prompt = (
         """You are an independent Indian health insurance claim review assistant.
@@ -368,7 +567,10 @@ If no source supports a relevant conclusion, use Insufficient information.
 A likely challengeable verdict is not a promise of payment; a likely justified verdict is not a final decision.
 Explain the relevant elapsed period when known. Mention the applicable version is unconfirmed if UIN absent.
 Select existing EXCERPT IDs for evidence; each must directly support your reasoning.
-One quotation per source. Do not invent clause numbers, quotations, sources or IDs.
+Select up to four distinct, directly relevant excerpts, including multiple clauses from one source if needed.
+Do not invent clause numbers, quotations, sources or IDs.
+If UIN is missing, explain that retrieved wording is a candidate and ask for the actual issued policy schedule.
+For each case include a practical checklist of records to collect, distinguishing documents to request from documents already verified.
 Use plain language. Do not recommend purchasing insurance. Draft only a message a customer can review/send;
 if justified, request clarification rather than making unsupported accusations.
 Return a JSON object with verdict (exactly Likely justified, Likely challengeable, or Insufficient information),
@@ -380,32 +582,39 @@ LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
     result = ask_ai(prompt)
     allowed = {"Likely justified", "Likely challengeable", "Insufficient information"}
     if result.get("verdict") not in allowed:
-        return insufficient("The AI response did not contain a valid assessment.")
+        return case_insufficient("The AI response did not contain a valid assessment.")
     ids = result.get("evidence_ids", [])
     if not isinstance(ids, list):
-        return insufficient("No reliable supporting policy evidence was selected.")
+        return case_insufficient("No reliable supporting policy evidence was selected.")
     evidence = []
     seen = set()
     for key in ids:
         if not isinstance(key, str) or key not in chunks:
-            return insufficient("The assessment referred to an unverified policy excerpt.")
+            return case_insufficient("The assessment referred to an unverified policy excerpt.")
         item = chunks[key]
-        if item["source"] in seen:
+        if key in seen:
             continue
-        seen.add(item["source"])
+        seen.add(key)
+        if len(evidence) >= 4:
+            break
         # Only original extracted PDF words are shared with the user.
         # Clause numbers are shown only if literally present in the excerpt.
         clause = re.search(r"\b(?:Excl\s*0?[0-9]{1,2})\b", item["quote"], re.I)
         evidence.append({"clause":clause.group(0) if clause else "See cited PDF page", **item})
     if not evidence:
-        return insufficient("No verified source passage was selected for this assessment.")
+        return case_insufficient("No verified source passage was selected for this assessment.")
     explanation = str(result.get("explanation") or "")
     if not uin:
         explanation += "\n\nProvisional assessment: the letter does not specify a verified policy UIN. The retrieved wording may not be the exact version applicable to this claim."
     steps = result.get("next_steps")
     if not isinstance(steps, list) or not steps or not all(isinstance(x, str) for x in steps):
         steps = ["Confirm the applicable policy version and ask the insurer to clarify the relevant clause."]
+    records = supporting_records(details)
+    steps = steps + ["Documents to collect: " + "; ".join(records) + "."]
+    sources = [{"type": "Retrieved policy wording (version to confirm if UIN absent)",
+                "url": url} for url in dict.fromkeys(item["source"] for item in evidence)]
     return {
         "verdict":result["verdict"], "explanation":explanation, "evidence":evidence,
-        "next_steps":steps, "appeal_message":str(result.get("appeal_message") or insufficient("")["appeal_message"])
+        "next_steps":steps, "supporting_documents":sources, "documents_to_collect":records,
+        "appeal_message":str(result.get("appeal_message") or insufficient("")["appeal_message"])
     }
