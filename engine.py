@@ -514,7 +514,8 @@ def source_candidates(documents, details):
                 chunks[key] = {"page": page, "quote": quote, "source": doc["url"],
                                "source_kind": doc.get("source_kind", "official"),
                                "source_label": doc.get("label", "")}
-                surrounding = " ".join(words[max(0, start-12):start+35])
+                surrounding = " ".join(words[max(0, start-12):start+65])
+                chunks[key]["context_text"] = surrounding
                 context.append(
                     f"EXCERPT {key} (PDF page {page}): {quote}\n"
                     f"Nearby text (context only): {surrounding}"
@@ -653,18 +654,29 @@ Distinguish non-disclosure from established fraud, PED waiting from specific-dis
 Where the first policy date is missing, do not assume the waiting period has not expired.
 If policy versions differ, explicitly identify uncertainty; do not merge conflicting provisions.
 If no source supports a relevant conclusion, use Insufficient information.
-A likely challengeable verdict is not a promise of payment; a likely justified verdict is not a final decision.
+The verdict ALWAYS describes the INSURER'S REJECTION, never the validity of the customer's claim.
+- Likely challengeable: the stated rejection appears unsupported by the applicable evidence, conditional on missing facts.
+- Likely justified: the stated rejection appears supported by the applicable evidence.
+- Insufficient information: a missing fact or applicable clause prevents assessment.
+Ensure your verdict, explanation, action plan, and message agree with one another.
+Never imply the moratorium rules out proven fraud: mention that exception when discussing moratorium.
+Do not assert payment is guaranteed or that a policy version is applicable without confirmation.
 Explain the relevant elapsed period when known. Mention the applicable version is unconfirmed if UIN absent.
 Select existing EXCERPT IDs for evidence; each must directly support your reasoning.
 Select up to four distinct, directly relevant excerpts, including multiple clauses from one source if needed.
+For each selected ID return evidence_quotes mapping that ID to an exact consecutive 8–25 word quotation from its Nearby text,
+containing the operative rule, duration, condition or exception (rather than only a heading).
+Do not use ellipses or paraphrase in quotations. If the excerpt does not substantiate the statement, select another.
+Avoid internal EXCERPT IDs in the explanation or message; refer to the PDF page and clause instead.
 Do not invent clause numbers, quotations, sources or IDs.
 If UIN is missing, explain that retrieved wording is a candidate and ask for the actual issued policy schedule.
 For each case include a practical checklist of records to collect, distinguishing documents to request from documents already verified.
 Use plain language. Do not recommend purchasing insurance. Draft only a message a customer can review/send;
-if justified, request clarification rather than making unsupported accusations.
+if the REJECTION is likely justified, request clarification rather than making unsupported accusations.
+For an unconfirmed policy version, draft a conditional request for review, not an unconditional demand for payment.
 Return a JSON object with verdict (exactly Likely justified, Likely challengeable, or Insufficient information),
 explanation (string), evidence_ids (array of exact provided IDs, even for a conditional verdict when relevant),
-next_steps (array of meaningful ordered strings), appeal_message (string).
+evidence_quotes (object mapping selected IDs to exact quotations), next_steps (array of meaningful ordered strings), appeal_message (string).
 LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
         + "\nPOLICY DOCUMENT CONTEXT AND SELECTABLE EXCERPTS:\n" + context
     )
@@ -676,11 +688,20 @@ LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
     if not isinstance(ids, list):
         return case_insufficient("No reliable supporting policy evidence was selected.")
     evidence = []
+    quotes = result.get("evidence_quotes")
+    if not isinstance(quotes, dict):
+        quotes = {}
     seen = set()
     for key in ids:
         if not isinstance(key, str) or key not in chunks:
             return case_insufficient("The assessment referred to an unverified policy excerpt.")
-        item = chunks[key]
+        item = dict(chunks[key])
+        surrounding = item.pop("context_text", item["quote"])
+        quote = quotes.get(key)
+        if isinstance(quote, str):
+            quote = " ".join(quote.split())
+            if 8 <= len(quote.split()) <= 25 and quote in surrounding:
+                item["quote"] = quote
         if key in seen:
             continue
         seen.add(key)
