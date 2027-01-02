@@ -626,7 +626,7 @@ def retrieval_terms(details):
     if "waiting" in reason or "exclusion" in reason:
         terms.update({"waiting period": 9, "excl02": 8, "specific waiting": 8,
                       "excl03": 9, "initial waiting": 10})
-    if any(x in reason for x in ("initial", "30 days", "first 30", "thirty days")):
+    if any(x in reason for x in ("initial", "30 days", "30-day", "30 day", "first 30", "thirty days")):
         terms.update({"30 days": 14, "thirty days": 14, "excl03": 15,
                       "initial waiting period": 15, "accident": 6})
     # Reason-specific retrieval only; no predefined verdicts.
@@ -643,6 +643,7 @@ def retrieval_terms(details):
     for triggers, keywords in groups:
         if any(t in reason for t in triggers):
             terms.update({k:max(terms.get(k,0),10) for k in keywords})
+    terms.update({k:max(terms.get(k, 0), 3) for k in ("except", "unless", "shall not apply", "not applicable", "provided that")})
     terms.update({k:max(terms.get(k, 0), 1) for k in ("exclusion", "waiting period")})
     return terms
 
@@ -708,6 +709,64 @@ def candidate_passages(chunks, details):
     return output
 
 
+def initial_waiting_ground(ground):
+    return bool(re.search(r"\b(?:30\s*[-– ]?\s*days?|thirty\s*[-– ]?\s*days?|initial|first\s+month|excl\s*0?3)\b", normalized(ground))
+                and re.search(r"waiting|excl\s*0?3", normalized(ground)))
+
+
+def accident_exception_windows(text):
+    """Locate a complete initial-waiting exception, not an unrelated accident mention."""
+    raw = " ".join(text.split())
+    for m in re.finditer(r"\b(?:except(?:\s+for)?\s+(?:claims?|expenses?|treatment|hospitali[sz]ation)(?:\s+\w+){0,7}\s+(?:due\s+to|arising\s+from|caused\s+by|resulting\s+from)\s+(?:an?\s+)?accidents?|(?:waiting\s+period|exclusion)\s+(?:shall|will|does)\s+not\s+(?:be\s+applicable|apply)\s+(?:to|for)\s+(?:claims?\s+)?(?:arising\s+)?(?:due\s+to|from)\s+(?:an?\s+)?accidents?)\b", raw, flags=re.I):
+        before = raw[max(0,m.start()-500):m.start()]
+        # The relevant 30-day condition must be in the same clause, not somewhere else on the page.
+        if not re.search(r"\b(?:30|thirty)\s*[-– ]?\s*days?\b[^.;]{0,240}$", before, re.I):
+            continue
+        if re.search(r"\b(?:24|36|48)\s*[-– ]?\s*months?\b", before[-160:], re.I):
+            continue
+        start_word = len(raw[:m.start()].split())
+        end_word = len(raw[:m.end()].split())
+        words = raw.split()
+        # Preserve the exception and its immediately attached condition.
+        pos = max(0, end_word-20)
+        quote = " ".join(words[pos:min(len(words),pos+25)])
+        yield pos, quote, " ".join(words[max(0,start_word-60):end_word+35])
+
+
+def explicit_accident_fact(letter):
+    """Require an affirmative causal statement in the letter; never infer injury from a diagnosis."""
+    for sentence in re.split(r"[\n.!?]+", letter):
+        s = normalized(sentence)
+        if re.search(r"\b(?:not|no|denied|disputed|alleged|allegedly|unclear|unconfirmed|whether|possible|suspected|if|unless|without)\b", s.split("accident")[0]):
+            continue
+        if re.search(r"\b(?:result(?:ed|ing)?\s+from|arose\s+from|caused\s+by|due\s+to|following|sustained\s+in)\s+(?:an?\s+|the\s+)?(?:road\s+|traffic\s+|motor\s+vehicle\s+)?accident\b", s):
+            return True
+    return False
+
+
+def single_accident_waiting_review(letter, details, chunks):
+    """Only resolve the stated initial-waiting ground when both fact and exception are present."""
+    grounds = claim_grounds(details)
+    if len(grounds)!=1 or not initial_waiting_ground(grounds[0]) or not explicit_accident_fact(letter):
+        return None
+    ids = [key for key,item in chunks.items() if item.get("initial_accident_exception")]
+    if not ids:
+        return None
+    key = ids[0]
+    explanation = ("The letter states that the injury resulted from an accident. "
+                   "The retrieved initial waiting-period clause expressly excepts qualifying accidental claims. "
+                   "On that evidence the stated waiting-period rejection is likely challengeable, "
+                   "provided the accident is covered and the wording applies to the issued policy. "
+                   "This is not a determination that every expense is payable.")
+    return {"verdict":"Likely challengeable","explanation":explanation,
+            "evidence_ids":[key],"evidence_quotes":{key:chunks[key]["quote"]},
+            "issues":[{"ground":grounds[0],"status":"Likely challengeable","explanation":explanation,"evidence_ids":[key]}],
+            "next_steps":["Confirm the exact issued policy version and any endorsements.",
+                          "Collect the accident history, hospital admission record and discharge summary.",
+                          "Ask the insurer to reassess the initial waiting-period rejection against the accident exception."],
+            "appeal_message":"Dear Claims Team, please review the rejection based on the initial waiting period. The hospital records describe accidental injury, and the retrieved wording provides an exception for qualifying accidental claims. Please confirm the applicable policy clause and reconsider the claim under the actual issued policy, including any other applicable conditions."}
+
+
 def source_candidates(documents, details):
     """Allocate evidence retrieval to each actual rejection ground and each source."""
     terms = retrieval_terms(details)
@@ -727,6 +786,19 @@ def source_candidates(documents, details):
         ranked = sorted(pages,key=lambda pair:page_score(pair[1],terms),reverse=True)
         selections += [(pg,text,terms) for pg,text in ranked[:4] if page_score(text,terms)>0]
         emitted = set()
+        # Search every retrieved page for the operative accident exception,
+        # independently of general relevance scores.
+        if any(initial_waiting_ground(g) for g in grounds):
+            for page,text in pages:
+                matches = list(accident_exception_windows(text))
+                if not matches:
+                    continue
+                pos,quote,surrounding = matches[0]
+                indexed = doc.get("source_kind")=="indexed"
+                key=f"S{d}{'T' if indexed else 'P'}{page}A{pos}"
+                chunks[key]={"page":None if indexed else page,"quote":quote,"source":doc["url"],"source_kind":doc.get("source_kind","official"),"source_label":doc.get("label",""),"context_text":surrounding,"initial_accident_exception":True}
+                context.append(f"EXCERPT {key} (waiting-period exception; {'indexed text, no PDF page' if indexed else f'PDF page {page}'}): {quote}\nNearby text (context only): {surrounding}")
+                break
         for page,text,rank_terms in selections:
             words = re.findall(r"\S+",text)
             windows = []
@@ -917,6 +989,7 @@ Treat the insurer's assertions and claimant's assertions as separate allegations
 Migration within the same insurer is NOT portability between different insurers; never use the former clause to establish the latter.
 For every separate rejection ground return one issue assessment, even if no relevant provision is found. Use "Needs verification" when facts or evidence are missing. Do not turn one proven ground into a verdict about unrelated grounds.
 Distinguish non-disclosure from established fraud, PED waiting from specific-disease waiting.
+Check the complete rule AND its exceptions before accepting a rejection. A stated 30-day waiting-period denial for an accidental injury is challengeable if the retrieved rule expressly excludes qualifying accidental claims from that waiting period. Do not apply this exception to unrelated exclusions, disputed accident facts, or non-covered injuries.
 Where the first policy date is missing, do not assume the waiting period has not expired.
 If policy versions differ, explicitly identify uncertainty; do not merge conflicting provisions.
 For multiple rejection grounds, explain each separately with its factual and policy evidence or explicitly say which ground is unresolved. Distinguish original versus increased sum insured and portability credits when applicable. Do not assume disputed medical necessity without documentation. An overall challengeable verdict is not a finding that every expense is payable.
@@ -960,10 +1033,12 @@ LETTER:\n""" + letter + "\nEXTRACTED DETAILS:\n" + json.dumps(details)
         return (result.get("verdict") in allowed and isinstance(ids, list) and bool(ids)
                 and all(isinstance(key, str) and key in chunks for key in ids))
 
-    try:
-        result = ask_ai(prompt)
-    except RuntimeError:
-        return case_insufficient("The AI assessment service is temporarily unavailable. Retrieved passages are preserved for your review.", "more_evidence_needed")
+    result = single_accident_waiting_review(letter, details, chunks)
+    if result is None:
+        try:
+            result = ask_ai(prompt)
+        except RuntimeError:
+            return case_insufficient("The AI assessment service is temporarily unavailable. Retrieved passages are preserved for your review.", "more_evidence_needed")
     if not valid_selection(result):
         # Model output may omit IDs when uncertain. One bounded repair attempt.
         try:
