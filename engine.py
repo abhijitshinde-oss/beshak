@@ -170,7 +170,7 @@ def extract_details(letter):
 The claimant and letterhead may be fictional; identify the actual insurer only
 from the named health insurance product. Never use a fictional letterhead
 company as the identity of the actual insurer. In portability cases identify the current insurer and current plan, not the previous insurer or previous product. Preserve plan variants, numbers and tiers; remove generic descriptors such as trailing health insurance or policy if they are not part of the product name.
-Return keys: plan (exact product name without company prefix), insurer
+Return keys: plan (exact product name without company prefix), base_product (only when the product has a separately named variant, otherwise null), variant (exact variant or tier name if stated, otherwise null), insurer
 (actual product insurer if explicitly identifiable, otherwise null), uin
 (if supplied, otherwise null), first_policy_date, hospitalization_date,
 continuous_coverage, rejection_reason, rejection_grounds (array of all separate grounds), missing_information, and search_terms
@@ -226,6 +226,30 @@ def product_name(plan, insurer=""):
     return name or str(plan or "").strip()[:140]
 
 
+def split_product(plan):
+    """Separate an explicitly delimited variant without guessing product versions."""
+    full = product_name(plan)
+    parts = re.split(r"\s+[-–—|:]\s*|\s*[-–—|:]\s+", full, maxsplit=1)
+    if len(parts) == 2 and len(compact(parts[0])) >= 4 and len(compact(parts[1])) >= 3:
+        return parts[0].strip(), parts[1].strip()
+    m = re.fullmatch(r"(.+?)\s*\(\s*(?:variant\s*:\s*)?([^()]+)\s*\)", full, re.I)
+    if m and len(compact(m[1])) >= 4 and len(compact(m[2])) >= 3:
+        return m[1].strip(), m[2].strip()
+    return full, ""
+
+
+def variant_present(variant, text):
+    # Preserve +, numeric version and other distinguishing characters.
+    # Allow PDF line wraps, but do not match Gold Plus against Gold.
+    needle = normalized(variant)
+    if not needle:
+        return False
+    pattern = r"(?<!\w)" + r"\s*".join(re.escape(part) for part in re.findall(r"\w+|[^\w\s]", needle)) + r"(?!\w)"
+    if not needle.endswith("+") and not needle.endswith("plus"):
+        pattern += r"(?!\s*(?:\+|plus\b))"
+    return bool(re.search(pattern, normalized(text)))
+
+
 def official_domain(details):
     # Prefer a uniquely identified current insurer over mentions in the plan.
     for value in (details.get("insurer"), details.get("plan")):
@@ -261,7 +285,7 @@ def policy_rank(url):
 def search_policy(details, broaden=True):
     """Search by UIN and product independently; retain official HTML pages too."""
     raw_plan = str(details.get("plan") or "").strip()[:140]
-    plan = product_name(raw_plan)
+    plan, variant = split_product(raw_plan)
     uin = clean_uin(details.get("uin"))
     if not plan and not uin:
         return []
@@ -276,6 +300,8 @@ def search_policy(details, broaden=True):
         queries.append(f"{uin} {plan} policy wording PDF")
     if plan:
         queries.append(f"{plan} health insurance policy wording PDF")
+        if variant and broaden:
+            queries.append(f"{plan} {variant} policy wording PDF")
         if broaden:
             queries.append(f'"{plan}" policy terms and conditions PDF downloads archived policy wording')
     found = {}
@@ -451,12 +477,16 @@ def matches_plan(doc, plan, uin):
     uin = clean_uin(uin)
     if uin and compact(uin) not in compact(" ".join(pages.values())):
         return False
-    name = compact(product_name(plan))
-    full_name = compact(plan)
+    base, variant = split_product(plan)
+    name = compact(base)
     title_compact = compact(opening)
-    # Match a normalized product name or its full name; an exact UIN alone
-    # is sufficient only if no contradictory named product was supplied.
-    return bool((name and name in title_compact) or (full_name and full_name in title_compact) or (uin and not name))
+    if not name:
+        return bool(uin)
+    if name not in title_compact:
+        return False
+    if variant and not variant_present(variant, " ".join(pages.values())):
+        return False
+    return True
 
 
 def retrieve_policies(details, deadline, candidate_urls=None, version_candidates=None):
@@ -826,6 +856,16 @@ def analyse_claim(letter, policy_mode="auto", policy_url="", policy_pdf=None, po
     if uin and compact(uin) not in compact(letter):
         uin = ""
     details["uin"] = uin
+    # Models may extract the product and the variant separately; reconstruct a
+    # structured name only when both strings occur in the supplied letter.
+    base = str(details.get("base_product") or "").strip()
+    variant = str(details.get("variant") or "").strip()
+    if (base and variant and compact(base) in compact(plan)
+            and compact(base) in compact(letter) and variant_present(variant, letter)
+            and not split_product(plan)[1]
+            and compact(plan) in {compact(base), compact(base + variant)}):
+        plan = base + " – " + variant
+        details["plan"] = plan
     if not plan and not uin:
         return case_insufficient("The exact insurance product or UIN was not identified in the letter.", "missing_claim_facts")
     if policy_mode == "upload":
